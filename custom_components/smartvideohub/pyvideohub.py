@@ -7,6 +7,9 @@ from asyncio import ensure_future
 
 _LOGGER = logging.getLogger(__name__)
 SERVER_RECONNECT_DELAY = 30
+SERVER_CONNECT_TIMEOUT = 10
+KEEPALIVE_INTERVAL = 30
+KEEPALIVE_TIMEOUT = 10
 
 MODEL_VIDEOHUB = "VideoHub"
 MODEL_STREAMING = "Streaming"
@@ -21,6 +24,12 @@ class SmartVideoHub(asyncio.Protocol):
         self._errorMessage = None
         self._connected = False
         self._connecting = False
+        self._stopped = False
+        self._connect_task = None
+        self._reconnect_handle = None
+        self._keepalive_task = None
+        self._received = asyncio.Event()
+        self._eventLoop = loop
         self.initialised = asyncio.Event()
         self.inputs = dict()
         self.filtered_inputs = dict()
@@ -31,11 +40,8 @@ class SmartVideoHub(asyncio.Protocol):
         self.teranex_set = dict()
         self.model = None
         self.name = ""
-        # TCP delivers the protocol in arbitrary chunks: keep the incomplete
-        # last line and the current block between data_received calls.
-        self._buffer = ""
+        self._receive_buffer = b""
         self._current_block = None
-        self._stopped = False
 
         if loop:
             _LOGGER.debug("Latching onto an existing event loop")
@@ -43,138 +49,194 @@ class SmartVideoHub(asyncio.Protocol):
 
     def connection_made(self, transport):
         """asyncio callback for a successful connection."""
+        if self._stopped:
+            transport.close()
+            return
         _LOGGER.debug("Connected to Black Magic Smart Video Hub API")
+        self._receive_buffer = b""
+        self._current_block = None
+        self.initialised.clear()
         self._transport = transport
         self._connected = True
         self._connecting = False
+        if transport is not None:
+            self._keepalive_task = ensure_future(self.keep_alive())
 
     def data_received(self, data):
-        """asyncio callback when data is received on the socket"""
-        if not data:
-            return
-        self._buffer += data.decode("utf-8", errors="replace")
-        *lines, self._buffer = self._buffer.split("\n")
-        for raw in lines:
-            self._process_line(raw.rstrip("\r") + "\n")
+        """Parse complete lines while retaining partial TCP frames and block state."""
+        self._received.set()
+        self._receive_buffer += data
+        while b"\n" in self._receive_buffer:
+            raw_line, self._receive_buffer = self._receive_buffer.split(b"\n", 1)
+            self._process_line(raw_line.rstrip(b"\r").decode("utf-8", errors="replace"))
 
     def _process_line(self, line):
-        """Handle one complete protocol line."""
-        current_block = self._current_block
+        """Parse a protocol line, including numbered block headers."""
         if not line.strip():
-            # Blank line ends a block
             self._current_block = None
-        else:
-            search = re.search("([A-Z ]+):[\r\n]", line)
-            line_conf = line.split(": ")
+            return
 
-            if search:
-                current_block = self._current_block = search.group(1)
-                _LOGGER.debug("Parsing block %s", current_block)
-                if current_block == "END PRELUDE":
-                    self.initialised.set()
-                    self._send_update_callback(output_id=0)
-            elif current_block == "INPUT LABELS":
-                input_number = int(line.split(" ", 1)[0]) + 1
-                input_label = line.split(" ", 1)[1].strip()
-                self.inputs.setdefault(input_number, input_label)
-                if input_label != "Input " + str(input_number):
-                    self.filtered_inputs.setdefault(input_number, input_label)
-                _LOGGER.debug("Named input %i as %s", input_number, input_label)
-            elif current_block == "OUTPUT LABELS":
-                output_number = int(line.split(" ", 1)[0]) + 1
-                output_label = line.split(" ", 1)[1].strip()
-                self.outputs[output_number]["name"] = output_label
-                self.outputs[output_number]["output"] = output_number
-                _LOGGER.debug(
-                    "Named output %i as %s", output_number, output_label
-                )
-            elif current_block == "VIDEO OUTPUT ROUTING":
-                output_id = int(line.split(" ", 1)[0]) + 1
-                input_id = int(line.split(" ", 1)[1]) + 1
-                self.outputs[output_id]["input"] = input_id
-                self.outputs[output_id]["input_name"] = self.get_input_name(input_id)
-                _LOGGER.debug(
-                    "Output %i is now displaying input %i", output_id, input_id
-                )
-                if self.initialised.is_set():
-                    self._send_update_callback(output_id=output_id)
-            elif current_block == "VIDEOHUB DEVICE":
-                self.model = MODEL_VIDEOHUB
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
+        search = re.fullmatch(r"[A-Z][A-Z0-9 ]*:", line)
+        line_conf = line.split(": ", 1)
+
+        if search:
+            self._current_block = line[:-1]
+            _LOGGER.debug("Parsing block %s", self._current_block)
+            if self._current_block == "END PRELUDE":
+                self.initialised.set()
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "INPUT LABELS":
+            input_number = int(line.split(" ", 1)[0]) + 1
+            input_label = line.split(" ", 1)[1].strip()
+            self.inputs[input_number] = input_label
+            if input_label != "Input " + str(input_number):
+                self.filtered_inputs[input_number] = input_label
+            else:
+                self.filtered_inputs.pop(input_number, None)
+            _LOGGER.debug("Named input %i as %s", input_number, input_label)
+        elif self._current_block == "OUTPUT LABELS":
+            output_number = int(line.split(" ", 1)[0]) + 1
+            output_label = line.split(" ", 1)[1].strip()
+            self.outputs[output_number]["name"] = output_label
+            self.outputs[output_number]["output"] = output_number
+            _LOGGER.debug(
+                "Named output %i as %s", output_number, output_label
+            )
+        elif self._current_block == "VIDEO OUTPUT ROUTING":
+            output_id = int(line.split(" ", 1)[0]) + 1
+            input_id = int(line.split(" ", 1)[1]) + 1
+            self.outputs[output_id]["input"] = input_id
+            self.outputs[output_id]["input_name"] = self.get_input_name(input_id)
+            _LOGGER.debug(
+                "Output %i is now displaying input %i", output_id, input_id
+            )
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=output_id)
+        elif self._current_block == "VIDEOHUB DEVICE":
+            self.model = MODEL_VIDEOHUB
+            if len(line_conf) == 2:
+                self.attrs[line_conf[0]] = line_conf[1].strip()
+                if line_conf[0] == "Friendly Name":
+                    self.name = line_conf[1].strip()
+        elif self._current_block == "IDENTITY":
+            if len(line_conf) == 2:
+                self.attrs[line_conf[0]] = line_conf[1].strip()
+                if line_conf[0] == "Model":
+                    if line_conf[1].startswith(
+                        ("Blackmagic Web Presenter", "Blackmagic Streaming Encoder")
+                    ):
+                        self.model = MODEL_STREAMING
+                elif line_conf[0] == "Label":
+                    self.name = line_conf[1].strip()
+        elif self._current_block == "STREAM SETTINGS":
+            if len(line_conf) == 2:
+                self.stream_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "STREAM STATE":
+            if len(line_conf) == 2:
+                self.stream_state[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "TERANEX MINI DEVICE":
+            self.model = MODEL_TERANEX
+            if len(line_conf) == 2:
+                if line_conf[0] == "Unique ID":
                     self.attrs[line_conf[0]] = line_conf[1].strip()
-                    if line_conf[0] == "Friendly Name":
-                        self.name = line_conf[1].strip()
-            elif current_block == "IDENTITY":
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
-                    self.attrs[line_conf[0]] = line_conf[1].strip()
-                    if line_conf[0] == "Model":
-                        if line_conf[1].startswith("Blackmagic Web Presenter"):
-                            self.model = MODEL_STREAMING
-                    elif line_conf[0] == "Label":
-                        self.name = line_conf[1].strip()
-            elif current_block == "STREAM SETTINGS":
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
-                    self.stream_set[line_conf[0]] = line_conf[1].strip()
-                if self.initialised.is_set():
-                    self._send_update_callback(output_id=0)
-            elif current_block == "STREAM STATE":
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
-                    self.stream_state[line_conf[0]] = line_conf[1].strip()
-                if self.initialised.is_set():
-                    self._send_update_callback(output_id=0)
-            elif current_block == "TERANEX MINI DEVICE":
-                self.model = MODEL_TERANEX
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
-                    if line_conf[0] == "Unique ID":
-                        self.attrs[line_conf[0]] = line_conf[1].strip()
-                    elif line_conf[0] == "Label":
-                        self.name = line_conf[1].strip()
-                    self.teranex_set[line_conf[0]] = line_conf[1].strip()
-                if self.initialised.is_set():
-                    self._send_update_callback(output_id=0)
-            elif current_block == "VIDEO OUTPUT":
-                if len(line_conf) == 2 and line_conf[1].strip() != "":
-                    self.teranex_set[line_conf[0]] = line_conf[1].strip()
-                if self.initialised.is_set():
-                    self._send_update_callback(output_id=0)
+                elif line_conf[0] == "Label":
+                    self.name = line_conf[1].strip()
+                self.teranex_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "VIDEO OUTPUT":
+            if len(line_conf) == 2:
+                self.teranex_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
 
     def connection_lost(self, exc):
-        """asyncio callback for a lost TCP connection"""
+        """Notify subscribers and retry until the device returns."""
         self._connected = False
-        self._buffer = ""
-        self._current_block = None
-        self.initialised.set()
-        self._send_update_callback()
-        _LOGGER.error("Connection to the server lost")
+        self._transport = None
+        self.initialised.clear()
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
+        self._send_update_callback(output_id=0)
         if not self._stopped:
-            self.connect()
+            _LOGGER.warning(
+                "Connection to Smart Video Hub lost; retrying in %s seconds",
+                SERVER_RECONNECT_DELAY,
+            )
+            self._schedule_reconnect()
+
+    def _schedule_reconnect(self):
+        """Keep at most one pending retry timer."""
+        if self._stopped or self._reconnect_handle is not None:
+            return
+        self._reconnect_handle = self._eventLoop.call_later(
+            SERVER_RECONNECT_DELAY, self.connect
+        )
+
+    async def _async_connect(self):
+        return await asyncio.wait_for(
+            self._eventLoop.create_connection(
+                lambda: self, self._cmdServer, self._cmdServerPort
+            ),
+            timeout=SERVER_CONNECT_TIMEOUT,
+        )
+
+    def _connection_attempt_done(self, task):
+        # Retrieve background failures even when connect() was not awaited.
+        error = None if task.cancelled() else task.exception()
+        if task is not self._connect_task:
+            return
+        self._connect_task = None
+        self._connecting = False
+        if error is not None and not self._stopped:
+            _LOGGER.warning(
+                "Cannot connect to Smart Video Hub at %s:%s: %s; retrying in %s seconds",
+                self._cmdServer, self._cmdServerPort, error, SERVER_RECONNECT_DELAY,
+            )
+            self._schedule_reconnect()
 
     def connect(self):
-        _LOGGER.info(
-            str.format(
-                "Connecting to Smart Video Hub at {0}:{1}",
-                self._cmdServer,
-                self._cmdServerPort,
-            )
-        )
+        """Start one connection attempt, shared by concurrent callers."""
+        if self._reconnect_handle is not None:
+            self._reconnect_handle.cancel()
+            self._reconnect_handle = None
+        if self._stopped:
+            return None
+        if self._connect_task is not None and not self._connect_task.done():
+            return self._connect_task
+        self._eventLoop = self._eventLoop or asyncio.get_running_loop()
+        _LOGGER.info("Connecting to Smart Video Hub at %s:%s", self._cmdServer, self._cmdServerPort)
         self._connecting = True
-        coro = self._eventLoop.create_connection(
-            lambda: self, self._cmdServer, self._cmdServerPort
-        )
-        return ensure_future(coro)
+        self._connect_task = ensure_future(self._async_connect())
+        self._connect_task.add_done_callback(self._connection_attempt_done)
+        return self._connect_task
 
     def start(self):
-        """Public method for initiating connectivity with the envisalink."""
-        self.connect()
+        """Start connecting, including retries while the device is offline."""
         self._stopped = False
-        _LOGGER.info("Connected to server")
+        self.connect()
 
     def stop(self):
-        """Public method for shutting down connectivity with the envisalink."""
-        self._connected = False
+        """Close the connection and cancel all background work."""
         self._stopped = True
+        self._connected = False
+        self._connecting = False
+        self.initialised.clear()
+        if self._reconnect_handle is not None:
+            self._reconnect_handle.cancel()
+            self._reconnect_handle = None
+        for task in (self._connect_task, self._keepalive_task):
+            if task is not None:
+                task.cancel()
+        self._connect_task = self._keepalive_task = None
         if self._transport is not None:
             self._transport.close()
+            self._transport = None
 
     def _send_update_callback(self, output_id=False):
         """Internal method to notify all update callback subscribers."""
@@ -238,12 +300,20 @@ class SmartVideoHub(asyncio.Protocol):
             return None
 
     async def keep_alive(self):
-        """Send a keepalive command to reset its watchdog timer."""
-        while self._connected:
-            _LOGGER.debug("Sending keepalive to the server")
-            command = "PING:\n\n"
-            self._transport.write(command.encode("ascii"))
-            await asyncio.sleep(120)
+        """Detect silent TCP failures as well as explicit disconnects."""
+        while self._connected and not self._stopped:
+            await asyncio.sleep(KEEPALIVE_INTERVAL)
+            if not self._connected or self._stopped:
+                return
+            try:
+                self._received.clear()
+                self._transport.write(b"PING:\n\n")
+                await asyncio.wait_for(self._received.wait(), KEEPALIVE_TIMEOUT)
+            except (TimeoutError, OSError):
+                _LOGGER.warning("Smart Video Hub heartbeat failed; reconnecting")
+                if self._transport is not None:
+                    self._transport.abort()
+                return
 
     def get_outputs(self):
         return self.outputs
@@ -259,7 +329,7 @@ class SmartVideoHub(asyncio.Protocol):
 
     @property
     def connected(self):
-        return self._connected
+        return self._connected and self.initialised.is_set()
 
     def add_update_callback(self, method):
         """Public method to add a callback subscriber."""

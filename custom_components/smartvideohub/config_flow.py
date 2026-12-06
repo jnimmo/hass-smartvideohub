@@ -26,17 +26,20 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, str]:
         data[CONF_PORT],
         loop=hass.loop
     )
-    await client.connect()
-
     try:
-        await client.initialised.wait()
+        async with asyncio.timeout(30):
+            await client.connect()
+            await client.initialised.wait()
+        if not client.connected:
+            raise ConnectionError("Device disconnected during discovery")
 
         return {"title": client.name}
 
     except Exception as e:
-        client.stop()
         _LOGGER.error("Communication Error: %s: %s", e.__class__.__name__, str(e))
         raise ValueError("communication_error") from e
+    finally:
+        client.stop()
 
 
 @config_entries.HANDLERS.register(DOMAIN)

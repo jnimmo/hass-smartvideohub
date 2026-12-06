@@ -1,6 +1,7 @@
 import logging
 
 from homeassistant.components.button import ENTITY_ID_FORMAT, ButtonEntity
+from homeassistant.core import callback
 from homeassistant.helpers.entity import async_generate_entity_id, DeviceInfo
 from .const import *
 
@@ -49,6 +50,19 @@ class StreamingButtonDevice(ButtonEntity):
             hass=hass,
         )
         self._attr_device_info = deviceInfo
+
+    async def async_added_to_hass(self):
+        """Refresh availability on disconnect and after a fresh prelude."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._dev.add_update_callback(self._handle_update))
+
+    @property
+    def available(self):
+        return self._dev.connected
+
+    @callback
+    def _handle_update(self, output_id=0):
+        self.async_write_ha_state()
 
     async def async_press(self) -> None:
         """Update the current selected option."""
