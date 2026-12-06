@@ -54,6 +54,11 @@ class StreamingSwitchDevice(SwitchEntity):
         dev.add_update_callback(self.update_callback)
 
     @property
+    def available(self):
+        """Only expose controls after the reconnected device sends its prelude."""
+        return self._dev.connected
+
+    @property
     def is_on(self):
         """Retrieve latest state."""
         if self._attr_translation_key == "streaming":
@@ -61,8 +66,6 @@ class StreamingSwitchDevice(SwitchEntity):
                 return False
             else:
                 return True
-
-        self._attr_available = self._dev.connected
 
     async def async_turn_on(self) -> None:
         """Update the current selected option."""
